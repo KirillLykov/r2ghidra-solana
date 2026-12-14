@@ -26,6 +26,44 @@ static bool IsLikelySolanaImport(const char *name) {
 	return name && (r_str_startswith (name, "sol_") || !strcmp (name, "abort"));
 }
 
+// ELF e_flags of a Solana program carry the SBPF version (1, 2 or 3).
+// r2 reports them as a string such as "0x3"; returns -1 if unknown.
+static long long SbpfElfFlags(RBinInfo *info) {
+	if (!info || !info->flags || !*info->flags) {
+		return -1;
+	}
+	char *end = nullptr;
+	const long long v = strtoll (info->flags, &end, 0);
+	return (end && *end == '\0') ? v : -1;
+}
+
+// SBPFv3 places the bytecode at 1 << 32 (MM_BYTECODE_START) and .rodata at 0.
+// v3 programs use static syscalls, so they have no sol_* imports to detect.
+static bool HasSbpfV3TextLayout(RCore *core) {
+#if R2_VERSION_NUMBER >= 60109
+	RVecRBinSection *sections = r_bin_get_sections_vec (core->bin);
+	if (!sections) {
+		return false;
+	}
+	RBinSection *sec = nullptr;
+	R_VEC_FOREACH (sections, sec) {
+#else
+	const RList *sections = r_bin_get_sections (core->bin);
+	if (!sections) {
+		return false;
+	}
+	RListIter *iter = nullptr;
+	void *pos = nullptr;
+	r_list_foreach (sections, iter, pos) {
+		auto *sec = reinterpret_cast<RBinSection *>(pos);
+#endif
+		if (sec && sec->name && !strcmp (sec->name, ".text") && sec->vaddr >= 0x100000000ULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool LooksLikeSolanaBpf(RCore *core) {
 	if (!core || !core->bin) {
 		return false;
@@ -38,6 +76,13 @@ static bool LooksLikeSolanaBpf(RCore *core) {
 		if (ContainsCaseInsensitive (info->abi, "sbpf")) {
 			return true;
 		}
+		const long long eflags = SbpfElfFlags (info);
+		if (eflags >= 1 && eflags <= 3) {
+			return true;
+		}
+	}
+	if (HasSbpfV3TextLayout (core)) {
+		return true;
 	}
 #if R2_VERSION_NUMBER >= 60109
 	RVecRBinImport *imports = r_bin_get_imports_vec (core->bin);
@@ -102,6 +147,10 @@ static bool LooksLikeSbpfV3Layout(RCore *core) {
 	return rodata_high || (stack_high && heap_high);
 }
 
+// The sBPF_v3 sleigh spec decodes the SBPFv2-style relocated memory
+// instruction classes, but real SBPFv3 programs keep the classic encodings
+// (ldxdw 0x79, stxdw 0x7b, lddw 0x18) that the default spec handles. So a
+// detected v3 program uses "default"; only an explicit asm.cpu picks "v3".
 static std::string DetectSbpfFlavor(RCore *core) {
 	const char *asm_cpu = core ? r_config_get (core->config, "asm.cpu") : nullptr;
 	if (ContainsCaseInsensitive (asm_cpu, "v3")) {
@@ -114,8 +163,9 @@ static std::string DetectSbpfFlavor(RCore *core) {
 	if (info) {
 		if (ContainsCaseInsensitive (info->cpu, "v3")
 			|| ContainsCaseInsensitive (info->abi, "v3")
-			|| ContainsCaseInsensitive (info->flags, "v3")) {
-			return "v3";
+			|| ContainsCaseInsensitive (info->flags, "v3")
+			|| SbpfElfFlags (info) == 3) {
+			return "default";
 		}
 		if (ContainsCaseInsensitive (info->cpu, "v0")
 			|| ContainsCaseInsensitive (info->abi, "v0")
@@ -123,7 +173,7 @@ static std::string DetectSbpfFlavor(RCore *core) {
 			return "v0";
 		}
 	}
-	return LooksLikeSbpfV3Layout (core) ? "v3" : "v0";
+	return (LooksLikeSbpfV3Layout (core) || HasSbpfV3TextLayout (core)) ? "default" : "v0";
 }
 
 template<typename T> class BaseMapper {

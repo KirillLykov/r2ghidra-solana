@@ -79,16 +79,15 @@ bool read_virtual(RCore *core, ut64 addr, uint1 *buf, size_t len) {
 	if (ok) {
 		return true;
 	}
-	int rd = r_io_read_at(core->io, addr, buf, ilen);
-	if (rd == ilen) {
+	// r_io_read_at returns bool (success), not a byte count.
+	if (r_io_read_at(core->io, addr, buf, ilen)) {
 		return true;
 	}
 	const ut64 paddr = r_io_v2p(core->io, addr);
 	if (paddr == UT64_MAX) {
 		return false;
 	}
-	rd = r_io_read_at(core->io, paddr, buf, ilen);
-	return rd == ilen;
+	return r_io_read_at(core->io, paddr, buf, ilen);
 }
 
 ut64 read_u64_le(const uint1 *p) {

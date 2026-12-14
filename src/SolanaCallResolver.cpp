@@ -239,7 +239,8 @@ static bool decode_sbpf_call_imm32(RCore *core, ut64 call_addr, uint32_t *imm) {
 		return false;
 	}
 	ut8 bytes[8] = {0};
-	if (r_io_read_at (core->io, call_addr, bytes, sizeof (bytes)) != static_cast<int> (sizeof (bytes))) {
+	// r_io_read_at returns bool (success), not a byte count.
+	if (!r_io_read_at (core->io, call_addr, bytes, sizeof (bytes))) {
 		return false;
 	}
 	if (bytes[0] != 0x85) {
@@ -372,9 +373,29 @@ bool resolve_sbpf_internal_call_target(
 		out_target);
 }
 
+// The sleigh "syscall" space is narrower than the 32-bit murmur3 hash that
+// SBPF call instructions carry in imm (v3 static syscalls, or v0 after relocs
+// are applied), so the varnode offset may be truncated (0x686093bb -> 0x93bb).
+// Read the full imm straight from the instruction bytes instead.
+static const char *resolve_sbpf_syscall_from_insn(R2Architecture *arch, const Address &call_addr) {
+	RCoreLock core (arch->getCore ());
+	uint32_t imm32 = 0;
+	if (!decode_sbpf_call_imm32 (core, call_addr.getOffset (), &imm32)) {
+		return nullptr;
+	}
+	return get_sbpf_syscall_name (imm32);
+}
+
 std::string resolve_sbpf_call_name(R2Architecture *arch, const PcodeOp *op) {
 	if (!arch || !op || op->numInput() < 1) {
 		return {};
+	}
+
+	if (op->code() == CPUI_CALL) {
+		const char *syscall = resolve_sbpf_syscall_from_insn(arch, op->getAddr());
+		if (syscall) {
+			return std::string(syscall);
+		}
 	}
 
 	const Varnode *target = op->getIn(0);
